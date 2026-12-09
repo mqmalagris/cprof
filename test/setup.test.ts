@@ -89,9 +89,9 @@ test("setup backs up a profile's .claude.json before changing its MCP servers", 
 });
 
 test("when claude mcp fails partway, the backup taken before it is still there to restore from", () => {
-  const failing: McpRunner = (profile, args) => {
+  const failing: McpRunner = (profile, args, name) => {
     if (args[1] === "add-json") throw new Error("claude mcp add-json failed");
-    fakeMcp(profile, args);
+    fakeMcp(profile, args, name);
   };
   expect(() => apply(plan(config, home, { now: new Date("2026-10-03T12:00:00Z") }), failing)).toThrow("add-json failed");
   const backup = join(home, ".claude.json.cprof-backup-2026-10-03T12-00-00-000Z");

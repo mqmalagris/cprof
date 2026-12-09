@@ -18,8 +18,11 @@ import {
   resolveProfiles,
   saveConfig,
 } from "./config";
+import { type McpAdd, MCP_USAGE, McpUsageError, parseMcpAdd, wantsHelp } from "./mcp";
 import {
+  type Action,
   apply,
+  backupOf,
   describe,
   knownServers,
   type McpRunner,
@@ -28,6 +31,7 @@ import {
   type PlanOptions,
   readClaudeJson,
   readUserMcp,
+  serverPlaces,
 } from "./setup";
 
 const home = homedir();
@@ -54,9 +58,9 @@ function runClaude(profile: Profile, args: string[]) {
   return r.status ?? 1;
 }
 
-const runMcp: McpRunner = (profile, args) => {
+const runMcp: McpRunner = (profile, args, name) => {
   const status = runClaude(profile, args);
-  if (status !== 0) throw new CliError(`claude ${args.slice(0, 2).join(" ")} ${args[4]} failed for ${profile.name} (exit ${status})`);
+  if (status !== 0) throw new CliError(`claude ${args.slice(0, 2).join(" ")} ${name} failed for ${profile.name} (exit ${status})`);
 };
 
 function usage(profiles: Profile[]) {
@@ -68,6 +72,7 @@ function usage(profiles: Profile[]) {
     ["cprof list", "show profiles.json: each profile's dir and MCP list"],
     ["cprof add <name> [--dir <path>] [--mcp a,b]", "create a profile (dir defaults to ~/.claude-<name>)"],
     ["cprof edit <name> --mcp +a,-b", "add or remove MCP servers on a profile"],
+    ["cprof mcp add <profile> <name> [options] [-- cmd args]", "create a new MCP server on a profile (claude mcp add -s user)"],
     ["cprof rename <name> <new-name>", "rename a profile (its folder and login stay put)"],
     ["cprof remove <name>", "drop a profile from profiles.json (its folder is kept)"],
     ["cprof setup", "apply profiles.json: share config, split MCP servers"],
@@ -77,7 +82,7 @@ function usage(profiles: Profile[]) {
     "usage:",
     ...rows.map(([c, d]) => `  ${c.padEnd(width)}   ${d}`),
     "",
-    "init, add, edit, rename, remove and setup take --dry-run to show what would change.",
+    "init, add, edit, mcp add, rename, remove and setup take --dry-run to show what would change.",
     `config: ${configPath}`,
   ].join("\n");
 }
@@ -114,6 +119,11 @@ function requireKnown(config: Config, names: string[]) {
     throw new CliError(`no profile has MCP server ${unknown.join(", ")} configured; known: ${[...known].sort().join(", ")}`);
 }
 
+function printPlan(dry: boolean, steps: string[]) {
+  console.log(dry ? "would:" : "doing:");
+  for (const step of steps) console.log(`  ${step}`);
+}
+
 /** Shows the plan for `cfg` and, unless it's a dry run, applies it. Returns false when the plan has errors. */
 function planAndApply(cfg: Config, dry: boolean, opts: PlanOptions = {}): boolean {
   const p = plan(cfg, home, opts);
@@ -121,8 +131,7 @@ function planAndApply(cfg: Config, dry: boolean, opts: PlanOptions = {}): boolea
   for (const e of p.errors) console.error(`error: ${e}`);
   if (p.errors.length > 0) return false;
   if (p.actions.length === 0) console.log("nothing to do");
-  else console.log(dry ? "would:" : "doing:");
-  for (const a of p.actions) console.log(`  ${describe(a)}`);
+  else printPlan(dry, p.actions.map(describe));
   if (!dry) apply(p, runMcp);
   return true;
 }
@@ -168,6 +177,104 @@ function edit(config: Config, args: string[]) {
   if (!commit(next, flags.dryRun, { only: name, forceRemove: { [name]: remove } })) return 1;
   if (!flags.dryRun) console.log(`${name} now has: ${next.profiles[name].mcp?.join(", ") || "no MCP servers"}`);
   return 0;
+}
+
+/**
+ * One name, one definition: a name configured anywhere is copied with edit, never created twice.
+ * Each refusal says what to run next for the state the name is actually in.
+ */
+function refuseTakenName(config: Config, target: string, name: string) {
+  const places = serverPlaces(config, home, name);
+  if (places.length === 0) return;
+  const lists = (profile: string) => (config.profiles[profile].mcp ?? []).includes(name);
+  const userScopeHolders = places.filter((p) => p.scope === "user").map((p) => p.profile);
+
+  if (userScopeHolders.includes(target)) {
+    if (userScopeHolders.length > 1)
+      throw new CliError(`${name} is already in ${userScopeHolders.join(", ")}; pick another name, or remove it from each of them first`);
+    // Not listed usually means an earlier mcp add stopped before saving profiles.json.
+    if (!lists(target))
+      throw new CliError(`${name} is already in ${target} but not in profiles.json; record it with: cprof edit ${target} --mcp +${name}`);
+    throw new CliError(`${name} is already in ${target}; remove it first with cprof edit ${target} --mcp -${name}`);
+  }
+  const [firstHolder] = userScopeHolders;
+  const projectPlace = places.find((p) => p.profile === target) ?? places[0];
+  if (firstHolder === undefined || projectPlace.profile === target)
+    throw new CliError(`${name} is scoped to a project folder in ${projectPlace.profile}; pick another name or remove that one first`);
+
+  const source = userScopeHolders.find(lists) ?? firstHolder;
+  // setup removes an unlisted copy once another profile lists the name, so copying from it would move it.
+  if (!lists(source))
+    throw new CliError(
+      `${name} is configured in ${source} but not listed there in profiles.json; ` +
+        `record it there first with: cprof edit ${source} --mcp +${name}, then copy it with: cprof edit ${target} --mcp +${name}`,
+    );
+  throw new CliError(`${name} is configured in ${source}; copy it with: cprof edit ${target} --mcp +${name}`);
+}
+
+function parseMcpAddOrUsage(args: string[]): McpAdd {
+  try {
+    return parseMcpAdd(args);
+  } catch (e) {
+    throw e instanceof McpUsageError ? new CliError(e.message, 2) : e;
+  }
+}
+
+/** `cprof mcp add`: creates a new server on one profile through claude, then records it in profiles.json. */
+function mcp(config: Config, profiles: Profile[], args: string[]) {
+  const [sub, ...rest] = args;
+  if (["help", "--help", "-h"].includes(sub) || (sub === "add" && wantsHelp(rest))) {
+    console.log(MCP_USAGE);
+    return 0;
+  }
+  if (sub !== "add") throw new CliError(MCP_USAGE, 2);
+  const request = parseMcpAddOrUsage(rest);
+  const profile = profiles.find((p) => p.name === request.profile);
+  if (!profile) throw new CliError(`unknown profile "${request.profile}"\n${MCP_USAGE}`, 2);
+  requireSetUp(config, profile);
+  refuseTakenName(config, profile.name, request.name);
+  const next = editProfileMcp(config, profile.name, { add: [request.name], remove: [] });
+
+  const actions: Action[] = [];
+  if (existsSync(profile.claudeJson)) actions.push(backupOf(profile.claudeJson));
+  actions.push({ kind: "mcp-create", profile, name: request.name, addArgs: request.addArgs });
+  const alreadyListed = profile.mcp.includes(request.name);
+  const recordStep = alreadyListed ? [] : [`add ${request.name} to ${profile.name} in profiles.json`];
+  printPlan(request.dryRun, [...actions.map(describe), ...recordStep]);
+  if (request.dryRun) return 0;
+
+  claudeBin(); // a claude that can't be found fails here, before the backup
+  apply({ actions, warnings: [], errors: [] }, runMcp);
+  recordNewServer(next, profile, request.name);
+  reportNewServer(next, profile.name, request.name);
+  return 0;
+}
+
+/** Saves profiles.json, but only once the server is really in the profile's .claude.json. */
+function recordNewServer(next: Config, profile: Profile, name: string) {
+  // A zero exit isn't proof: a claude that stores servers elsewhere would leave profiles.json listing a ghost.
+  if (!Object.hasOwn(readUserMcp(profile.claudeJson), name))
+    throw new CliError(`claude reported success but ${name} isn't in ${profile.claudeJson}; profiles.json not changed`);
+  try {
+    saveConfig(configPath, next);
+  } catch (e) {
+    throw new CliError(
+      `${name} was added to ${profile.name}, but saving ${configPath} failed (${(e as Error).message}); ` +
+        `record it with: cprof edit ${profile.name} --mcp +${name}`,
+    );
+  }
+}
+
+/** Says what the profile has now, and how the server reaches the other profiles. */
+function reportNewServer(next: Config, profileName: string, name: string) {
+  console.log(`${profileName} now has: ${next.profiles[profileName].mcp?.join(", ")}`);
+  const others = resolveProfiles(next, home).filter((p) => p.name !== profileName);
+  const listing = others.filter((p) => p.mcp.includes(name)).map((p) => p.name);
+  // They already ask for this name, so setup will copy this definition there, credentials included.
+  if (listing.length > 0)
+    console.log(`${listing.join(", ")} also list${listing.length === 1 ? "s" : ""} ${name}; the next cprof setup copies it there`);
+  else if (others.length > 0)
+    console.log(`copy it to another profile with: cprof edit ${others.length === 1 ? others[0].name : "<profile>"} --mcp +${name}`);
 }
 
 function remove(config: Config, profiles: Profile[], args: string[]) {
@@ -241,10 +348,15 @@ function status(config: Config, profiles: Profile[]) {
   return 0;
 }
 
-function launch(config: Config, profile: Profile, args: string[]) {
+/** Starting claude before the shared folders are linked would let it create real folders where the links go. */
+function requireSetUp(config: Config, profile: Profile) {
   const missing = missingShared(config, home, profile);
   if (missing.length > 0)
     throw new CliError(`${profile.name} is not set up yet (${missing.join(", ")} not shared); run: cprof setup`);
+}
+
+function launch(config: Config, profile: Profile, args: string[]) {
+  requireSetUp(config, profile);
   // Ctrl+C reaches Claude through the shared console; cprof just waits for it to exit.
   process.on("SIGINT", () => {});
   return runClaude(profile, args);
@@ -274,6 +386,7 @@ function main(argv: string[]): number {
   if (cmd === "add") return add(config, rest);
   if (cmd === "edit") return edit(config, rest);
   if (cmd === "remove") return remove(config, profiles, rest);
+  if (cmd === "mcp") return mcp(config, profiles, rest);
 
   const profile = profiles.find((p) => p.name === cmd);
   if (!profile) throw new CliError(`unknown profile "${cmd}"\n${usage(profiles)}`, 2);

@@ -41,7 +41,7 @@ cprof personal              # then run /login with the personal account
 cprof status
 ```
 
-`init` keeps every MCP server you already have on the first profile. Give the new profile its own servers with `--mcp` (names must already exist in some profile), or later with `edit`.
+`init` keeps every MCP server you already have on the first profile. Give the new profile its own servers with `--mcp` (names must already exist in some profile), or later with `edit`. To set up a server no profile has yet, use `cprof mcp add` (see [Adding a new MCP server](#adding-a-new-mcp-server)).
 
 ## Commands
 
@@ -52,16 +52,35 @@ cprof list                              # profiles, dirs and MCP lists
 cprof status                            # logged-in account and live MCP servers per profile
 cprof add <name> [--dir <path>] [--mcp a,b]
 cprof edit <name> --mcp +a,-b           # add or remove MCP servers
+cprof mcp add <profile> <name> [options] [-- cmd args]
+                                        # create a new MCP server on a profile
 cprof rename <name> <new-name>          # folder and login stay put
 cprof remove <name>                     # drops it from the config; folder is kept
 cprof setup                             # apply the config to every profile
 ```
 
-`init`, `add`, `edit`, `rename`, `remove` and `setup` all take `--dry-run`.
+`init`, `add`, `edit`, `mcp add`, `rename`, `remove` and `setup` all take `--dry-run`.
 
 - `add` and `edit` show the plan, apply it to that one profile, and only then save the config. If something fails partway, the config is left as it was and running the same command again finishes the job.
 - `edit --mcp -name` removes that server from the profile. `setup` is more careful: it only removes a server from a profile when another profile lists it, and leaves servers it doesn't know about alone.
-- Before changing a profile's MCP servers, cprof backs up its `.claude.json` next to it as `.claude.json.cprof-backup-<time>`. MCP changes go through `claude mcp add-json` / `claude mcp remove`, never by editing the file directly.
+- Before changing a profile's MCP servers, cprof backs up its `.claude.json` next to it as `.claude.json.cprof-backup-<time>`. MCP changes go through `claude mcp add` / `add-json` / `remove`, never by editing the file directly.
+
+## Adding a new MCP server
+
+`add --mcp` and `edit --mcp` copy servers that some profile already has. To create one, use `cprof mcp add`, then copy it to other profiles with `edit`:
+
+```bash
+cprof mcp add personal notion --transport http https://mcp.notion.com/mcp
+cprof edit work --mcp +notion           # work gets the exact same definition
+```
+
+`cprof mcp add <profile> <name>` runs `claude mcp add -s user <name> ...` as that profile, passing everything after the name to `claude` unchanged, and records the name in that profile's `mcp` list once the server is really there. `claude`'s own options go after the name, and `--` starts the server's command (`cprof mcp add personal tool -e KEY=value -- my-tool --flag`).
+
+- Servers are always added at user scope, the only scope cprof manages. For a project or local server, run `claude mcp add -s project` yourself. `--web` (a claude.ai connector) isn't managed by cprof either; run it with `cprof <profile> mcp add --web ...`.
+- One name means one definition in every profile. If any profile already has that name, `mcp add` refuses and says what to run instead (usually `edit` to copy it). For the same server with different credentials per account, give each its own name (`github-work`, `github-personal`).
+- If another profile already lists the name in profiles.json without having it, the next `cprof setup` copies this new definition there, credentials included. `mcp add` tells you when that's the case.
+- The profile has to be set up first (`cprof setup`), for the same reason launching it does.
+- The command cprof prints hides the values of `-e` and `-H` (`KEY=***`). The URL and anything after `--` are printed as typed, so keep tokens out of them, and `claude`'s own confirmation can show header values it doesn't treat as secret. The real values reach `claude`, which stores them in plain text in `.claude.json`, and the `.cprof-backup-*` copies hold them too.
 
 ## Configuration
 
@@ -86,6 +105,7 @@ The config lives at `~/.config/cprof/profiles.json` (or `$XDG_CONFIG_HOME/cprof/
 
 - **Never `rm -rf` a profile folder.** It contains links into your main `~/.claude`, and a recursive delete can follow them. Remove the links first (on Windows, `rmdir <link>`; elsewhere, `rm <link>`), then the folder.
 - Run `cprof setup` (or `cprof add`) before the first launch of a new profile. cprof refuses to start a profile whose shared folders aren't linked yet, because Claude would otherwise create real folders in their place.
+- A profile can't be named after a cprof command (`init`, `setup`, `status`, `list`, `add`, `edit`, `rename`, `remove`, `mcp`, `help`). If a profile you already have hits one of these after an upgrade, rename its key in profiles.json by hand.
 - Moving a profile to another folder isn't supported: `rename` keeps its folder. To move one, `remove` it, `add` it with the new `--dir`, and log in again.
 - If you already export `CLAUDE_CONFIG_DIR` in your shell, unset it before `cprof init`. cprof sets it per profile, and you can bring that folder in with `cprof add <name> --dir <it>`.
 - Don't run `/login` with a different account inside an existing profile. The login belongs to that profile's folder.

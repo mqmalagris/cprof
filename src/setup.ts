@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { type Config, type Profile, resolveProfiles } from "./config";
+import { displayArgs, USER_SCOPE } from "./mcp";
 
 export type McpServers = Record<string, unknown>;
 
@@ -23,12 +24,14 @@ export type Action =
   | { kind: "copy"; from: string; to: string }
   | { kind: "backup"; from: string; to: string }
   | { kind: "mcp-add"; profile: Profile; name: string; server: unknown }
+  /** A new server, created by `claude mcp add <addArgs>` from the user's own arguments rather than copied. */
+  | { kind: "mcp-create"; profile: Profile; name: string; addArgs: string[] }
   | { kind: "mcp-remove"; profile: Profile; name: string };
 
 export type Plan = { actions: Action[]; warnings: string[]; errors: string[] };
 
-/** Runs `claude mcp ...` for a profile. Swapped out in tests. */
-export type McpRunner = (profile: Profile, args: string[]) => void;
+/** Runs `claude mcp ...` for a profile; `name` is the server it acts on, for error messages. Swapped out in tests. */
+export type McpRunner = (profile: Profile, args: string[], name: string) => void;
 
 type ClaudeJson = {
   oauthAccount?: { emailAddress?: string };
@@ -138,6 +141,19 @@ export function knownServers(config: Config, home: string): Set<string> {
   return names;
 }
 
+export type ServerPlace = { profile: string; scope: "user" | "project" };
+
+/** Where a server name is configured, so a refusal can say which profile has it and at which scope. */
+export function serverPlaces(config: Config, home: string, name: string): ServerPlace[] {
+  const places: ServerPlace[] = [];
+  for (const p of resolveProfiles(config, home)) {
+    const data = readClaudeJson(p.claudeJson);
+    if (Object.hasOwn(data.mcpServers ?? {}, name)) places.push({ profile: p.name, scope: "user" });
+    if (projectMcp(data).some(({ servers }) => Object.hasOwn(servers, name))) places.push({ profile: p.name, scope: "project" });
+  }
+  return places;
+}
+
 export type PlanOptions = {
   now?: Date;
   /** Servers the user explicitly took off a profile; removed even if no other profile lists them. */
@@ -146,6 +162,11 @@ export type PlanOptions = {
   only?: string;
 };
 
+/** The copy of a profile's .claude.json taken before cprof changes its MCP servers. */
+export function backupOf(claudeJson: string, now = new Date()): Action {
+  return { kind: "backup", from: claudeJson, to: `${claudeJson}.cprof-backup-${now.toISOString().replace(/[:.]/g, "-")}` };
+}
+
 function planMcp(profiles: Profile[], opts: PlanOptions, out: Plan) {
   const now = opts.now ?? new Date();
   const forced = (p: Profile, name: string) => opts.forceRemove?.[p.name]?.includes(name) ?? false;
@@ -153,7 +174,6 @@ function planMcp(profiles: Profile[], opts: PlanOptions, out: Plan) {
   const userScope = (p: Profile) => state.get(p.name)!.mcpServers ?? {};
   const projectScope = (p: Profile) => projectMcp(state.get(p.name)!);
   const listedBy = (name: string) => profiles.filter((p) => p.mcp.includes(name));
-  const stamp = now.toISOString().replace(/[:.]/g, "-");
   // Definitions are read before anything is applied, so moving a server between profiles in one run is safe.
   // User-scope definitions win; a project-scoped one is the fallback source to copy from.
   const findSource = (name: string) =>
@@ -184,8 +204,7 @@ function planMcp(profiles: Profile[], opts: PlanOptions, out: Plan) {
       if (listedBy(name).length > 0 || forced(p, name)) mcpActions.push({ kind: "mcp-remove", profile: p, name });
       else out.warnings.push(`MCP server "${name}" in ${p.name} is not listed in profiles.json; left alone`);
     }
-    if (mcpActions.length > 0 && existsSync(p.claudeJson))
-      out.actions.push({ kind: "backup", from: p.claudeJson, to: `${p.claudeJson}.cprof-backup-${stamp}` });
+    if (mcpActions.length > 0 && existsSync(p.claudeJson)) out.actions.push(backupOf(p.claudeJson, now));
     out.actions.push(...mcpActions);
   }
 }
@@ -208,6 +227,7 @@ export function describe(a: Action): string {
     case "copy": return `copy ${a.from} -> ${a.to}`;
     case "backup": return `back up ${a.from} -> ${a.to}`;
     case "mcp-add": return `add MCP server ${a.name} to ${a.profile.name}`;
+    case "mcp-create": return `run claude mcp add ${displayArgs(a.addArgs)} (as ${a.profile.name})`;
     case "mcp-remove": return `remove MCP server ${a.name} from ${a.profile.name}`;
   }
 }
@@ -232,10 +252,13 @@ export function apply(p: Plan, runMcp: McpRunner) {
         copyFileSync(a.from, a.to);
         break;
       case "mcp-add":
-        runMcp(a.profile, ["mcp", "add-json", "-s", "user", a.name, JSON.stringify(a.server)]);
+        runMcp(a.profile, ["mcp", "add-json", "-s", USER_SCOPE, a.name, JSON.stringify(a.server)], a.name);
+        break;
+      case "mcp-create":
+        runMcp(a.profile, ["mcp", "add", ...a.addArgs], a.name);
         break;
       case "mcp-remove":
-        runMcp(a.profile, ["mcp", "remove", "-s", "user", a.name]);
+        runMcp(a.profile, ["mcp", "remove", "-s", USER_SCOPE, a.name], a.name);
         break;
     }
   }
