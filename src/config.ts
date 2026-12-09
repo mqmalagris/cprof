@@ -16,7 +16,7 @@ export type Profile = {
 };
 
 export const RESERVED = new Set([
-  "init", "setup", "status", "list", "add", "edit", "rename", "remove", "help", "--help", "-h",
+  "init", "setup", "status", "list", "add", "edit", "rename", "remove", "mcp", "help", "--help", "-h",
 ]);
 
 /** Folders shared by default: skills, slash commands, and projects (memory and session transcripts). */
